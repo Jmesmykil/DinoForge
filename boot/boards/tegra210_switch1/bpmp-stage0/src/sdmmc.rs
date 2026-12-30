@@ -7,8 +7,9 @@
 
 use crate::bringup::{
     BOOT_CFG, mmio_read8, mmio_read16, mmio_read32, mmio_write8, mmio_write16, mmio_write32,
-    usleep,
+    uart_put_hex32, uart_puts, usleep,
 };
+use crate::lcd;
 
 const APB_MISC_GP_SDMMC1_PAD_CFGPADCTRL: u32 = 0x7000_0A98;
 const CAR_CLK_SOURCE_SDMMC1: u32 = 0x150;
@@ -167,6 +168,9 @@ impl Sdmmc1 {
         sd.set_clock(0x00); // 24.728 MHz Default Speed (SDHCI div=1, clock.c:884)
         if use_4bit && BOOT_CFG.storage.max_khz >= 50_000 {
             sd.try_enable_high_speed();
+        } else {
+            uart_puts("[SDMMC1] mode=DS25\r\n");
+            lcd::puts("[SDMMC1] mode=DS25\n");
         }
         Ok(sd)
     }
@@ -176,14 +180,14 @@ impl Sdmmc1 {
         mmio_write16(self.base + SDHCI_BLK_CNT, 1);
         mmio_write16(self.base + SDHCI_XFER_MODE, XFER_SINGLE_READ);
         self.cmd(6, arg, 0x3A, true)?; // CMD6: SWITCH_FUNC (64-byte status block)
-        self.wait_int(INT_BRR, "SD CMD6 BRR")?;
+        self.wait_int(INT_BRR, "SD CMD6 BRR", 6, arg)?;
         // Clear INT_BRR BEFORE draining 16 FIFO words
         mmio_write32(self.base + SDHCI_INT_STATUS, INT_BRR);
         for i in 0..16usize {
             let word = mmio_read32(self.base + SDHCI_DATA_PORT);
             out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }
-        self.wait_int(INT_XFER_DONE, "SD CMD6 xfer")?;
+        self.wait_int(INT_XFER_DONE, "SD CMD6 xfer", 6, arg)?;
         mmio_write32(self.base + SDHCI_INT_STATUS, INT_CMD_DONE | INT_BRR | INT_XFER_DONE);
         Ok(())
     }
@@ -200,6 +204,8 @@ impl Sdmmc1 {
             if stale != 0 {
                 mmio_write32(self.base + SDHCI_INT_STATUS, stale);
             }
+            uart_puts("[SDMMC1] mode=DS25 fallback\r\n");
+            lcd::puts("[SDMMC1] mode=DS25 fallback\n");
             return;
         }
         // Mode 1 switch: commit Group 1 = 1 (High-Speed 50 MHz)
@@ -209,6 +215,8 @@ impl Sdmmc1 {
             if stale != 0 {
                 mmio_write32(self.base + SDHCI_INT_STATUS, stale);
             }
+            uart_puts("[SDMMC1] mode=DS25 fallback\r\n");
+            lcd::puts("[SDMMC1] mode=DS25 fallback\n");
             return;
         }
         // Accepted: disable SDCLK, lock tap=4, enable HISPD, clock CAR to 51 MHz, re-enable SDCLK
@@ -226,12 +234,35 @@ impl Sdmmc1 {
         }
         self.set_clock(0x00); // 51 MHz SD clock (PLLP_OUT0 / 8, SDHCI div=1)
         usleep(10);
+        uart_puts("[SDMMC1] mode=HS50\r\n");
+        lcd::puts("[SDMMC1] mode=HS50\n");
     }
 
-    fn wait_int(&self, flag: u32, err: &'static str) -> Result<(), &'static str> {
+    fn report_error(&self, cmd: u8, arg: u32, phase: &str, status: u32, timeout: bool) {
+        let present = mmio_read32(self.base + SDHCI_PRESENT);
+        let clock = mmio_read16(self.base + SDHCI_CLK_CTRL) as u32;
+        uart_puts("[SDMMC1] "); uart_puts(phase);
+        uart_puts(" cmd="); uart_put_hex32(cmd as u32);
+        uart_puts(" arg="); uart_put_hex32(arg);
+        uart_puts(" int="); uart_put_hex32(status);
+        uart_puts(" present="); uart_put_hex32(present);
+        uart_puts(" clock="); uart_put_hex32(clock);
+        uart_puts(if timeout { " timeout\r\n" } else { " controller-error\r\n" });
+
+        lcd::puts("\n[SD] "); lcd::puts(phase);
+        lcd::puts(if timeout { " timeout\n" } else { " controller-error\n" });
+        lcd::puts("[SD] cmd=0x"); lcd::put_hex32(cmd as u32);
+        lcd::puts(" arg=0x"); lcd::put_hex32(arg); lcd::puts("\n");
+        lcd::puts("[SD] int=0x"); lcd::put_hex32(status);
+        lcd::puts(" present=0x"); lcd::put_hex32(present);
+        lcd::puts(" clock=0x"); lcd::put_hex32(clock); lcd::puts("\n");
+    }
+
+    fn wait_int(&self, flag: u32, err: &'static str, cmd: u8, arg: u32) -> Result<(), &'static str> {
         for _ in 0..150_000u32 {
             let st = mmio_read32(self.base + SDHCI_INT_STATUS);
             if (st & INT_ERR) != 0 {
+                self.report_error(cmd, arg, err, st, false);
                 mmio_write32(self.base + SDHCI_INT_STATUS, st);
                 self.reset_cmd_dat();
                 return Err(err);
@@ -240,6 +271,7 @@ impl Sdmmc1 {
                 return Ok(());
             }
         }
+        self.report_error(cmd, arg, err, mmio_read32(self.base + SDHCI_INT_STATUS), true);
         self.reset_cmd_dat();
         Err(err)
     }
@@ -257,7 +289,7 @@ impl Sdmmc1 {
         }
         mmio_write32(self.base + SDHCI_ARG, arg);
         mmio_write16(self.base + SDHCI_CMD, (((idx as u16) & 0x3F) << 8) | (flags & 0xFF));
-        self.wait_int(INT_CMD_DONE, "SD cmd error")?;
+        self.wait_int(INT_CMD_DONE, "SD cmd error", idx, arg)?;
         if !has_data {
             mmio_write32(self.base + SDHCI_INT_STATUS, INT_CMD_DONE);
         }
@@ -270,14 +302,14 @@ impl Sdmmc1 {
         mmio_write16(self.base + SDHCI_BLK_CNT, 1);
         mmio_write16(self.base + SDHCI_XFER_MODE, XFER_SINGLE_READ);
         self.cmd(17, arg, 0x3A, true)?; // CMD17
-        self.wait_int(INT_BRR, "SD BRR error")?;
+        self.wait_int(INT_BRR, "SD BRR error", 17, arg)?;
         // Clear INT_BRR BEFORE draining 128 FIFO words
         mmio_write32(self.base + SDHCI_INT_STATUS, INT_BRR);
         for i in 0..128usize {
             let word = mmio_read32(self.base + SDHCI_DATA_PORT);
             buf[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }
-        self.wait_int(INT_XFER_DONE, "SD xfer error")?;
+        self.wait_int(INT_XFER_DONE, "SD xfer error", 17, arg)?;
         mmio_write32(self.base + SDHCI_INT_STATUS, INT_CMD_DONE | INT_BRR | INT_XFER_DONE);
         Ok(())
     }
@@ -297,7 +329,7 @@ impl Sdmmc1 {
         mmio_write16(self.base + SDHCI_XFER_MODE, xfer);
         self.cmd(op, arg, 0x3A, true)?; // CMD17 / CMD18 (with Auto-CMD12)
         for _ in 0..count {
-            self.wait_int(INT_BRR, "SD BRR error")?;
+            self.wait_int(INT_BRR, "SD BRR error", op, arg)?;
             // Clear INT_BRR FIRST so hardware's assertion of INT_BRR for block N+1 on word 128 is kept!
             mmio_write32(self.base + SDHCI_INT_STATUS, INT_BRR);
             for _ in 0..128usize {
@@ -305,7 +337,7 @@ impl Sdmmc1 {
                 dst = dst.wrapping_add(4);
             }
         }
-        self.wait_int(INT_XFER_DONE, "SD xfer error")?;
+        self.wait_int(INT_XFER_DONE, "SD xfer error", op, arg)?;
         mmio_write32(self.base + SDHCI_INT_STATUS, INT_CMD_DONE | INT_BRR | INT_XFER_DONE);
         Ok(())
     }
